@@ -1,0 +1,138 @@
+name: Release a model
+
+# Run by hand. It fetches NVIDIA's model, shrinks it, writes down recordings with the result to see that it
+# still hears, and publishes the files as a release named `<model>-int8-v<version>`. Programs fetch a release
+# by its tag and check the files against its SHA256SUMS, so a release is never changed: a new conversion gets
+# the next version.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: The model to release
+        type: choice
+        options: [nemotron-speech-streaming-en-0.6b]
+        default: nemotron-speech-streaming-en-0.6b
+      version:
+        description: Version of the converted files, a whole number that no release of this model has yet
+        type: string
+        required: true
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.model }}
+  cancel-in-progress: false
+
+env:
+  MODEL: ${{ inputs.model }}
+  TAG: ${{ inputs.model }}-int8-v${{ inputs.version }}
+  # What NVIDIA published, by its SHA-256, so that a changed upload is noticed and not converted unseen.
+  SOURCE: https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b/resolve/main/nemotron-speech-streaming-en-0.6b.nemo
+  SOURCE_SHA256: 283638054c44f6794e74fe9af9048d78a6d9d6c058c12131856c7859a62ac9cd
+  # The agreement that NVIDIA asks every copy of the model to come with.
+  AGREEMENT: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+  RECORDINGS: https://www.openslr.org/resources/12/test-clean.tar.gz
+
+jobs:
+  release:
+    name: ${{ inputs.model }}-int8-v${{ inputs.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[1-9][0-9]*$ ]] || { echo "::error::The version must be a whole number"; exit 1; }
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft | grep -q false; then
+            echo "::error::$TAG is already released. Choose the next version."; exit 1
+          fi
+
+      # The conversion holds several copies of a 2.5 GB model on disk at once.
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ${{ inputs.model }}/requirements.txt
+
+      - name: Install what the conversion needs
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1
+          pip install -r "$MODEL/requirements.txt"
+
+      # Before the long steps, so that a release is not built and then found to lack it.
+      - name: Fetch NVIDIA's agreement
+        run: |
+          mkdir -p out
+          if [ -f "$MODEL/LICENSE" ]; then
+            cp "$MODEL/LICENSE" out/LICENSE
+          else
+            curl -fL --retry 4 -A "Mozilla/5.0" -o out/LICENSE.html "$AGREEMENT"
+            grep -q "NVIDIA Open Model License" out/LICENSE.html || {
+              echo "::error::What $AGREEMENT gave is not the agreement. Add its text as $MODEL/LICENSE."; exit 1; }
+          fi
+          cp "$MODEL/NOTICE" out/NOTICE
+
+      - name: Fetch the model
+        run: |
+          mkdir dl
+          curl -fL --retry 4 -C - -o dl/model.nemo "$SOURCE"
+          echo "$SOURCE_SHA256  dl/model.nemo" | sha256sum --check
+
+      - name: Shrink it
+        run: python "$MODEL/convert.py" dl/model.nemo out/
+
+      - name: Fetch recordings
+        run: |
+          rm dl/model.nemo
+          curl -fL --retry 4 -C - -o dl/recordings.tar.gz "$RECORDINGS"
+          tar -xzf dl/recordings.tar.gz -C dl && rm dl/recordings.tar.gz
+
+      - name: Write them down with the shrunk model
+        run: python "$MODEL/verify.py" out/ dl/LibriSpeech/test-clean --most 50 --wrong 5.0 | tee heard.txt
+
+      - name: Sum up
+        working-directory: out
+        run: |
+          sha256sum decoder.onnx encoder.data encoder.onnx speech.json > SHA256SUMS
+          {
+            echo "### $TAG"
+            echo
+            tail -n 1 ../heard.txt
+            echo
+            echo '```'
+            cat SHA256SUMS
+            ls -l
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # A draft first, published once every file is attached, so that nobody fetches half a model.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "NVIDIA's \`$MODEL\` with 8-bit weights, as \`$MODEL/convert.py\` at $GITHUB_SHA made it from"
+            echo "$SOURCE (SHA-256 \`$SOURCE_SHA256\`)."
+            echo
+            echo "On the first 50 recordings of LibriSpeech test-clean: $(tail -n 1 heard.txt | sed 's/.*recordings, //')."
+            echo
+            echo "Licensed by NVIDIA Corporation under the NVIDIA Open Model License: see the licence and NOTICE files"
+            echo "attached, and $AGREEMENT."
+          } > notes.md
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "$TAG" --notes-file notes.md out/*
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

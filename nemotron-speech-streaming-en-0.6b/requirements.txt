@@ -1,0 +1,14 @@
+# torch without the parts for graphics cards, which the conversion does not use.
+--extra-index-url https://download.pytorch.org/whl/cpu
+nemo_toolkit[asr]==3.1.0
+# NeMo 3.1 needs torch.jit.script, which torch 2.16 no longer has.
+torch==2.12.1
+torchaudio==2.11.1
+onnx==1.24.0
+onnx-ir==1.2.0
+onnxruntime==1.32.0
+onnxscript==0.7.2
+numpy==2.5.5
+# For verify.py alone.
+jiwer==4.0.0
+soundfile==0.14.0
